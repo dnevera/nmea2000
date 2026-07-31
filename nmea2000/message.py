@@ -212,12 +212,17 @@ class NMEA2000Message:
             # field has part_of_primary_key=True. Two devices sharing the same hash causes
             # the second device to receive 0 entities in clients that group sensors by hash
             # (e.g. ha-nmea2000). Including the source identity in the primary key ensures
-            # each device produces a unique hash per PGN:
-            #   - source_iso_name.name: 64-bit ISO NAME integer, globally unique per NMEA
-            #     2000 specification §3.1 (Uniqueness of NAME), stable across bus restarts.
+            # each device produces a unique hash per PGN.
+            #
+            # WHY unique_number, NOT iso_name.name:
+            #   - unique_number: 21-bit value assigned by manufacturer per NMEA 2000 §3.1.1.
+            #     Stable across all bus events — device reinitialisation, power cycling, etc.
+            #   - iso_name.name: full 64-bit NAME integer, includes device_instance field
+            #     which changes when the device reinitialises on the bus. Using .name would
+            #     produce a different hash per session → new HA device entry every restart.
             #   - Fallback to self.source (1-byte SA) if ISO NAME not yet resolved.
             source_id = (
-                self.source_iso_name.name
+                self.source_iso_name.unique_number
                 if self.source_iso_name is not None
                 else self.source
             )
