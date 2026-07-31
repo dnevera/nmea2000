@@ -1,4 +1,58 @@
-"""NMEA2000 Decoder module to decode NMEA2000 messages from various input formats."""
+"""nmea2000/decoder.py — NMEA 2000 Frame Decoder.
+==================================================
+
+Decodes raw CAN frame bytes (in various ASCII/binary formats) into NMEA2000Message
+objects, optionally building a live map of devices on the bus.
+
+KEY CONCEPT: build_network_map MODE
+====================================
+When `build_network_map=True` (used by ha-nmea2000 HA integration):
+
+  1. The decoder maintains `source_to_iso_name: dict[int, IsoName]` — a map
+     from Source Address (SA, 0..253) to the device's 64-bit ISO NAME parsed
+     from PGN 60928 (ISO Address Claim) frames.
+
+  2. For any non-ISO-Claim PGN, if `source_to_iso_name.get(sa)` returns None:
+     → The message is SILENTLY DROPPED (`return None`) for the first 10 minutes
+       after decoder startup.  After 10 minutes it is processed with
+       source_iso_name=None (with a warning log).
+
+     This means: a gateway MUST broadcast PGN 60928 for each device BEFORE
+     broadcasting PGN 126996 (Product Information) or any other PGN for that
+     device.  If both arrive in the same TCP buffer flush, PGN 126996 is
+     processed before `source_to_iso_name` is populated → silent drop.
+
+TWO-BUG INTERACTION WITH message.py
+=====================================
+Bug 1 — Silent Drop (in this file, lines ~338-346):
+  PGN 126996 dropped if PGN 60928 not yet seen for that SA.
+  Fix: gateway must use two-phase announcement with a delay between
+  Phase 1 (PGN 60928) and Phase 2 (PGN 126996).
+  See: ydnu02_tcp_gateway/data_hub.py → ANNOUNCE_PRODUCT_INFO_DELAY
+
+Bug 2 — Hash Collision (in message.py, add_data()):
+  primary_key = f"{self.id}" (no source) → all devices share same MD5 for
+  PGN 126996 → second device gets 0 entities in HA device registry.
+  Fix: primary_key = f"{self.id}_{source_iso_name.name or self.source}"
+  See: nmea2000/message.py module docstring.
+
+DIAGNOSTIC SKILL — trace source_to_iso_name population::
+
+    python3 -c "
+    import logging
+    logging.basicConfig(level=logging.DEBUG)
+    from nmea2000.decoder import NMEA2000Decoder
+    dec = NMEA2000Decoder(build_network_map=True)
+    # Feed PGN 60928 first, then PGN 126996
+    for line in ['00:00:00.000 R 18EEFF40 7F 22 A6 59 00 82 33 C0',
+                 '00:00:00.000 R 19F01440 C0 86 15 05 83 19 59 44',
+                 '00:00:00.000 R 19F01440 D3 01 01']:
+        msg = dec.decode(line)
+        if msg:
+            print(f'PGN={msg.PGN} src={msg.source} iso={msg.source_iso_name} hash={msg.hash}')
+    print('source_to_iso_name:', dec.source_to_iso_name)
+    "
+"""
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
@@ -337,6 +391,22 @@ class DecoderBase(DecoderStaticsMixin):
 
             source_iso_name = self.source_to_iso_name.get(source_id, None)
             if source_iso_name is None and self.build_network_map:
+                # SILENT DROP — source device identity not yet known.
+                #
+                # In build_network_map mode the decoder requires PGN 60928
+                # (ISO Address Claim) to be processed for a source SA before
+                # any other PGN from that SA.  Until source_to_iso_name[sa] is
+                # populated, message.source_iso_name would be None, causing
+                # message.hash to be computed without device identity → hash
+                # collision across all unknown devices (see message.py Bug 2).
+                #
+                # The 10-minute grace window allows for late-joining devices
+                # that missed their Address Claim during the startup window.
+                #
+                # GATEWAY CONTRACT: broadcast PGN 60928 for EVERY device
+                # BEFORE broadcasting PGN 126996 for that device, with a
+                # sufficient delay between them (see ANNOUNCE_PRODUCT_INFO_DELAY
+                # in ydnu02_tcp_gateway/data_hub.py).
                 if self.started_at > datetime.now() - timedelta(minutes=10):
                     logger.debug(
                         "No ISO name found for source %s in PGN id %s. Skipping the message for now.",
@@ -438,7 +508,12 @@ class DecoderBase(DecoderStaticsMixin):
 
         # Handle ISO Address Claim messages and enrichment
         if nmea2000_message.PGN == ISO_CLAIM_PGN:
-            # In this message the data is a 64 bit unique NAME which is stable between network restarts
+            # PGN 60928 — ISO Address Claim.
+            # The 8-byte payload IS the 64-bit ISO NAME of the device.
+            # We store it in source_to_iso_name[sa] so that subsequent
+            # messages from the same SA get message.source_iso_name set.
+            # This is the trigger that ends the silent-drop window for
+            # that SA (see the silent drop comment above).
             old_source = self.source_to_iso_name.get(src, None)
             if old_source is not None and old_source.name == data_int:
                 logger.debug("Using existing ISO_CLAIM_PGN for source %s", src)

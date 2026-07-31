@@ -1,4 +1,99 @@
-from __future__ import annotations
+"""nmea2000/message.py — NMEA 2000 Message Data Model.
+======================================================
+
+This module defines NMEA2000Message and related types.
+
+ARCHITECTURAL KNOWLEDGE: PRIMARY KEY HASHING AND HA DEVICE IDENTITY
+=====================================================================
+
+When `build_network_map=True` (used by ha-nmea2000 integration and any client
+that needs device-level grouping), `add_data()` computes `self.hash` — an MD5
+digest of a `primary_key` string that uniquely identifies the *logical source*
+of a PGN message.
+
+This hash is used downstream by ha-nmea2000 (custom_components/nmea2000/hub.py)
+to construct sensor IDs and device card names:
+
+    sensor_name_prefix = f"{name}_{PGN}_{msg.id}_{msg.hash}_"
+    device_name = f"{description} ({source_iso_name...}) (PK: {msg.hash})"
+
+If two devices on the bus share the SAME `msg.hash` for a given PGN, Home
+Assistant will:
+  - Create a device card for the first device with all its entities.
+  - Silently reuse (overwrite via set_state) those same entities for the second
+    device, leaving the second device card with 0 entities in the HA registry.
+
+BUG HISTORY: PGN 126996 HASH COLLISION
+---------------------------------------
+Original code (before this fix):
+
+    primary_key = f"{self.id}"  # e.g. "productInformation"
+
+For PGN 126996 (Product Information), `self.id = "productInformation"` and
+no field has `part_of_primary_key = True`. Therefore *every device on the bus*
+produced the same primary_key string → same MD5:
+    hashlib.md5(b"productInformation").hexdigest() == "818d9516db08fd90ffd1967e3c403bed"
+
+SYMPTOM observed in Home Assistant device registry:
+  • Physical YDNU-02 (SA=64, unique_number=402047):
+      card name: "Product Information (Yacht Devices - PC Gateway - 402047) (PK: 818d9516db08fd90ffd1967e3c403bed)"
+      entities: 8  (got all sensors)
+  • Virtual TCP-GW (SA=200, unique_number=902047):
+      card name: "Product Information (2047 - PC Gateway - 902047) (PK: 818d9516db08fd90ffd1967e3c403bed)"
+      entities: 0  ("This device has no entities")
+
+FIX: Include source_iso_name.name (64-bit ISO NAME integer) in primary_key.
+The 64-bit NAME is guaranteed unique per physical device on the NMEA 2000 bus
+(per NMEA 2000 specification §3.1 — Uniqueness of NAME).
+When source_iso_name is not yet resolved, fall back to `self.source` (the
+1-byte Source Address, unique per bus at any given moment).
+
+FULL TWO-BUG INTERACTION (for gateway implementors)
+-----------------------------------------------------
+This fix alone is not sufficient if the gateway sends PGN 60928 and PGN 126996
+in the same TCP buffer flush. The decoder also silently drops PGN 126996 when
+`source_to_iso_name` is not yet populated (see decoder.py lines ~338-346):
+
+    source_iso_name = self.source_to_iso_name.get(source_id, None)
+    if source_iso_name is None and self.build_network_map:
+        return None  # silent drop — source not yet known
+
+GATEWAY REQUIREMENT: two-phase announcement:
+  Phase 1 — Broadcast PGN 60928 (Address Claim) for all devices immediately.
+  Phase 2 — Broadcast PGN 126996 (Product Info) ≥ 0.6 seconds later.
+
+This gives the decoder time to populate `source_to_iso_name` before Product
+Info arrives, ensuring `message.source_iso_name` is correctly set.
+
+See also: ydnu02_tcp_gateway/data_hub.py → ANNOUNCE_PRODUCT_INFO_DELAY
+
+DIAGNOSTIC SKILL — verify hash uniqueness between two devices::
+
+    python3 -c "
+    import hashlib
+    from nmea2000.decoder import NMEA2000Decoder
+    from nmea2000.encoder_formats import CanFrameAsciiEncoder
+    from nmea2000.message import NMEA2000Message, NMEA2000Field
+
+    enc = CanFrameAsciiEncoder()
+
+    # Build and encode PGN 60928 + 126996 for two different SAs
+    for sa, uid in [(64, 402047), (200, 902047)]:
+        dec = NMEA2000Decoder(build_network_map=True)
+        claim = NMEA2000Message(PGN=60928, source=sa, destination=255, priority=6)
+        claim.fields = [NMEA2000Field(id='uniqueNumber', raw_value=uid),
+                        NMEA2000Field(id='manufacturerCode', raw_value=717)]
+        for line in enc.encode(claim):
+            dec.decode(line.decode('ascii').rstrip())
+        prod = NMEA2000Message(PGN=126996, source=sa, priority=6)
+        prod.fields = [NMEA2000Field(id='modelId', value='YDNU-02'),
+                       NMEA2000Field(id='modelSerialCode', value=str(uid))]
+        for line in enc.encode(prod):
+            msg = dec.decode(line.decode('ascii').rstrip())
+            if msg and msg.PGN == 126996:
+                print(f'SA={sa} uid={uid} hash={msg.hash}')
+    "
+"""
 
 import binascii
 from datetime import date, datetime, time, timedelta
@@ -64,6 +159,40 @@ class NMEA2000Message:
         build_network_map: bool,
         raw_can_data: bytes | str,
     ):
+        """Populate message metadata and compute the primary key hash.
+
+        When `build_network_map=True` this method computes `self.hash` — an MD5
+        digest used by ha-nmea2000 to assign sensors to device cards in Home
+        Assistant.  The hash MUST be unique per (PGN, source device) pair.
+
+        PRIMARY KEY CONSTRUCTION:
+          primary_key = f"{self.id}_{source_id}"
+            + "_" + field.raw_value  for each field with part_of_primary_key=True
+
+          where source_id = source_iso_name.name (64-bit ISO NAME integer, globally
+          unique per NMEA 2000 spec §3.1) if source_iso_name is resolved, else
+          self.source (1-byte SA, unique on bus at decode time).
+
+        WHY source MUST be included:
+          Without source in primary_key, all devices on the bus share the same
+          hash for PGNs like 126996 (Product Information) where no field has
+          part_of_primary_key=True and self.id='productInformation' is constant.
+          This causes a silent sensor collision in Home Assistant: the second
+          device's product info sensors overwrite the first device's sensor
+          objects (via set_state), leaving the second device card with 0 entities.
+          See module docstring for the full bug history and fix rationale.
+
+        Args:
+            src: Source Address (SA) byte — 0..253, identifies node on the bus.
+            dest: Destination SA (255 = broadcast).
+            priority: CAN priority 0–7 (lower = higher priority).
+            timestamp: Frame reception timestamp.
+            source_iso_name: Resolved IsoName for src (from PGN 60928 Address
+                Claim), or None if not yet seen.  Populated by NMEA2000Decoder
+                from its `source_to_iso_name` map.
+            build_network_map: When True, compute self.hash for HA integration.
+            raw_can_data: Original raw CAN frame bytes for diagnostics.
+        """
         self.source = src
         self.destination = dest
         self.priority = priority
@@ -76,7 +205,23 @@ class NMEA2000Message:
             # Using MD5 as we don't need secure hashing and speed matters
             # For now, we will NOT include the ISO name in the primary key
             # primary_key = f"{self.id}_{self.source_iso_name.name if self.source_iso_name else '#'}"
-            primary_key = f"{self.id}"
+            # primary_key = f"{self.id}"
+            #
+            # Fix: The original code above produced the same hash for all devices on the bus
+            # for PGNs like 126996 (Product Information) where self.id is constant and no
+            # field has part_of_primary_key=True. Two devices sharing the same hash causes
+            # the second device to receive 0 entities in clients that group sensors by hash
+            # (e.g. ha-nmea2000). Including the source identity in the primary key ensures
+            # each device produces a unique hash per PGN:
+            #   - source_iso_name.name: 64-bit ISO NAME integer, globally unique per NMEA
+            #     2000 specification §3.1 (Uniqueness of NAME), stable across bus restarts.
+            #   - Fallback to self.source (1-byte SA) if ISO NAME not yet resolved.
+            source_id = (
+                self.source_iso_name.name
+                if self.source_iso_name is not None
+                else self.source
+            )
+            primary_key = f"{self.id}_{source_id}"
             for nmea_field in self.fields:
                 if nmea_field.part_of_primary_key:
                     primary_key += "_" + str(nmea_field.raw_value)
@@ -84,6 +229,9 @@ class NMEA2000Message:
                 "primary key: %s. iso name: %s", primary_key, self.source_iso_name
             )
             self.hash = hashlib.md5(primary_key.encode()).hexdigest()
+
+
+
 
     def apply_preferred_units(self, preferred_units: dict[PhysicalQuantities, str]):
         if len(preferred_units) == 0:
